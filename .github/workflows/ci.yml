@@ -1,0 +1,33 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: docker compose up -d --wait
+      - run: pytest
+
+  load-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: grafana/setup-k6-action@v1
+      - run: docker compose --profile full up -d --build --wait api worker
+      # Smaller than the real test: shared CI machines are slow. It still fails
+      # the build if a single seat is sold twice.
+      - run: k6 run -e USERS=500 loadtest/ticket_rush.js
+      - if: failure()
+        run: docker compose --profile full logs api worker
