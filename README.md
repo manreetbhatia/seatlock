@@ -7,8 +7,8 @@ even when thousands of people click at the same moment.
 
 **Stack:** Python, FastAPI, PostgreSQL, Redis, Docker, Prometheus, Grafana, k6, GitHub Actions
 
-**Result:** 2,000 users, 50 seats: exactly 50 bookings, 50 charges and 1,950
-clean "sold out" responses, in every one of 6 runs.
+**Result:** 2,000 users compete for 50 seats, and every run ends with exactly 50
+bookings and 50 charges. See the [load test results](#load-test-results).
 
 ![Seat map](docs/seat-map.png)
 
@@ -164,18 +164,21 @@ API process, and seat counts from the worker.
 
 ## Load test results
 
-2,000 users, 50 seats, every payment sent twice. Three runs of each, all with 50 bookings,
-50 charges, 1,950 sold out and 0 errors.
+2,000 users, 50 seats, every payment sent twice. Measured on a laptop (Apple M1 Pro, 10 cores,
+16 GB) running k6 and the whole Docker stack together. All 8 runs ended with exactly 50 bookings
+and 50 charges.
 
-| Arrival pattern | Hold request median | p95 | p99 |
-|---|---|---|---|
-| Spread over 5 seconds | 1.9 to 2.0 ms | 10 to 130 ms | 50 to 302 ms |
-| All at the same instant | 514 to 647 ms | 865 to 1,060 ms | 953 to 1,130 ms |
+| Arrival pattern | Clean runs | Hold request median | p95 | p99 |
+|---|---|---|---|---|
+| Spread over 5 seconds | 3 of 3 | 1.4 to 1.6 ms | 4 to 26 ms | 12 to 118 ms |
+| All at the same instant | 4 of 5 | 244 to 722 ms | 386 to 941 ms | 416 to 966 ms |
 
-Measured on one 4-core Linux cloud machine running k6 and the whole Docker stack together, so
-they compete for the same CPU. Your numbers will differ: run it yourself and quote your own.
+Times are from the clean runs, where the other 1,950 users all got a proper "sold out" answer. In
+the fifth all-at-once run, Docker Desktop's port forwarder ran out of network ports and dropped
+1,123 requests before they reached the API. Runs done back to back are the likely reason, so wait
+about a minute between them.
 
-`race_demo` on the same machine, 100 buyers for 1 seat: the naive version sold it
+`race_demo` on a 4-core Linux machine, 100 buyers for 1 seat: the naive version sold it
 17 times. Row locking, optimistic locking and a single atomic `UPDATE` each sold it once.
 
 ## Design choices
