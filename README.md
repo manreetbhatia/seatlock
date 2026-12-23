@@ -5,6 +5,8 @@
 A ticket booking backend that never sells a seat twice or charges a buyer twice,
 even when thousands of people click at the same moment.
 
+**[Live demo](https://seatlock-3npx.onrender.com)** (free hosting, so the first visit can take about a minute to wake up)
+
 **Stack:** Python, FastAPI, PostgreSQL, Redis, Docker, Prometheus, Grafana, k6, GitHub Actions
 
 **Result:** 2,000 users compete for 50 seats, and every run ends with exactly 50
