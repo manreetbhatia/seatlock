@@ -5,12 +5,18 @@
 A movie and event booking site with a live seat map. It never sells a seat twice or
 charges a buyer twice, even when thousands of people click at the same moment.
 
+**[Watch the demo video](https://cdn.jsdelivr.net/gh/manreetbhatia/seatlock@main/docs/demo.mp4)** (about a minute, no sound)
+
 **[Live demo](https://seatlock-3npx.onrender.com)** (free hosting, so the first visit can take about a minute to wake up)
 
 **Stack:** Python, FastAPI, WebSockets, PostgreSQL, Redis, Docker, Prometheus, Grafana, k6, GitHub Actions
 
 **Result:** 2,000 users compete for 50 seats, and every run ends with exactly 50
 bookings and 50 charges. See the [load test results](#load-test-results).
+
+Two buyers want the same two seats. One gets them, and the other is told at once:
+
+[![Two buyers going for the same seats](docs/demo.gif)](https://cdn.jsdelivr.net/gh/manreetbhatia/seatlock@main/docs/demo.mp4)
 
 ![Home page](docs/home.png)
 
