@@ -50,7 +50,7 @@ footer { border-top:1px solid var(--line); padding:20px max(20px,calc(50vw - 580
 .seatRow { display:flex; gap:6px; margin-bottom:6px; justify-content:center; align-items:center; } .seatRow > span { width:22px; color:var(--soft); font-size:.8rem; } .seatRow .aisle { margin-right:24px; }
 .seat { width:32px; height:32px; padding:0; border-radius:6px 6px 9px 9px; font-size:.75rem; border-color:var(--red); color:var(--red); transition:background .25s,color .25s; }
 .seat:hover:not(:disabled) { background:var(--tint); } .seat:disabled { opacity:1; }
-.seat.HELD { background:var(--held); border-color:var(--held); color:#7c2734; } .seat.BOOKED { background:var(--sold); border-color:var(--sold); color:#8d8486; } .seat.picked { background:var(--red); color:#fff; }
+.seat.HELD { background:var(--held); border-color:var(--held); color:#7c2734; } .seat.BOOKED { background:var(--sold); border-color:var(--sold); color:#8d8486; } .seat.picked,.seat.picked:hover:not(:disabled) { background:var(--red); color:#fff; }
 .seat.changed { animation:changed .9s; } @keyframes changed { 30% { transform:scale(1.35); } }
 .screen { margin:26px auto 0; width:min(420px,90%); text-align:center; color:var(--soft); font-size:.86rem; } .screen::before { content:""; display:block; height:26px; margin-bottom:6px; background:var(--tint); border-top:4px solid var(--red); clip-path:polygon(0 0,100% 0,92% 100%,8% 100%); }
 .key { display:flex; flex-wrap:wrap; justify-content:center; gap:6px 20px; margin-top:22px; font-size:.86rem; color:var(--soft); } .key i { display:inline-block; width:15px; height:15px; border-radius:4px; border:1px solid var(--red); margin-right:7px; vertical-align:-2px; }
