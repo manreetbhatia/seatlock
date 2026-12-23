@@ -1,4 +1,7 @@
-"""Putting a temporary hold on a seat, and giving it back."""
+"""Putting a temporary hold on one or more seats, and giving them back.
+
+A group is all or nothing: four friends never end up with three seats.
+"""
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -12,13 +15,14 @@ from app.errors import ApiError
 GRANT_HOLD = """
     UPDATE seats
        SET status = 'HELD', hold_id = $2, held_by = $3,
-           hold_expires_at = clock_timestamp() + make_interval(secs => $4)
-     WHERE id = $1
- RETURNING id, event_id, label, price_paise, hold_id, hold_expires_at
+           hold_expires_at = $4::timestamptz + make_interval(secs => $5)
+     WHERE id = ANY($1::bigint[])
+ RETURNING id, label, tier, price_paise, hold_expires_at
 """
+FREE_SEAT = """UPDATE seats SET status = 'AVAILABLE', hold_id = NULL, held_by = NULL, hold_expires_at = NULL"""
 
 
-async def _check_seat_limit(conn: asyncpg.Connection, event_id: int, user_id: str) -> None:
+async def _check_seat_limit(conn: asyncpg.Connection, event_id: int, user_id: str, wanted: int) -> None:
     """One person cannot grab the whole hall.
 
     "Count, then hold" is a race too: ten parallel requests could all count zero.
@@ -32,108 +36,120 @@ async def _check_seat_limit(conn: asyncpg.Connection, event_id: int, user_id: st
               AND (status = 'BOOKED' OR (status = 'HELD' AND hold_expires_at > clock_timestamp()))""",
         event_id, user_id,
     )
-    if count >= settings.max_seats_per_user:
-        raise ApiError(409, "SEAT_LIMIT", f"You can have at most {settings.max_seats_per_user} seats for this event")
+    if count + wanted > settings.max_seats_per_user:
+        raise ApiError(409, "SEAT_LIMIT", f"You can have at most {settings.max_seats_per_user} seats for one show")
 
 
-async def hold_seat(pool: asyncpg.Pool, cache: Cache, event_id: int, seat_id: int, user_id: str) -> asyncpg.Record:
-    """Hold one specific seat."""
+async def _grant(conn: asyncpg.Connection, seat_ids: list[int], hold_id: UUID, user_id: str) -> dict:
+    now = await conn.fetchval("SELECT clock_timestamp()")  # one expiry time for the whole group
+    rows = await conn.fetch(GRANT_HOLD, seat_ids, hold_id, user_id, now, float(settings.hold_ttl_s))
+    seats = [{"seat_id": r["id"], "seat": r["label"], "tier": r["tier"], "price_paise": r["price_paise"]}
+             for r in sorted(rows, key=lambda r: r["id"])]
+    return {"hold_id": hold_id, "seats": seats, "total_paise": sum(s["price_paise"] for s in seats),
+            "expires_at": rows[0]["hold_expires_at"], "seconds_left": settings.hold_ttl_s}
+
+
+async def hold_seats(pool: asyncpg.Pool, cache: Cache, event_id: int, seat_ids: list[int], user_id: str) -> dict:
+    """Hold exactly these seats, or none of them."""
+    seat_ids = sorted(set(seat_ids))
     hold_id = uuid4()
 
-    # Gate 1, Redis: SET NX EX. For a popular seat almost everyone stops here,
-    # without using a database connection.
-    if not await cache.try_hold(seat_id, hold_id, settings.hold_ttl_s):
-        raise ApiError(409, "SEAT_HELD", "Seat temporarily held by someone else")
+    # Gate 1, Redis: take every seat's key at once. For popular seats almost
+    # everyone stops here, without using a database connection.
+    if not await cache.try_hold(seat_ids, hold_id, settings.hold_ttl_s):
+        raise ApiError(409, "SEAT_HELD", "Sorry, someone else just picked one of those seats")
 
-    # Gate 2, Postgres: the row lock makes check-then-update atomic.
+    # Gate 2, Postgres: the row locks make check-then-update atomic.
     try:
         async with pool.acquire() as conn, conn.transaction():
-            await _check_seat_limit(conn, event_id, user_id)
-            seat = await conn.fetchrow(
+            await _check_seat_limit(conn, event_id, user_id, len(seat_ids))
+            # ORDER BY matters: if everyone locks seats in the same order, two
+            # overlapping groups (A1+A2 and A2+A1) wait in line instead of deadlocking.
+            rows = await conn.fetch(
                 """SELECT status, status = 'HELD' AND hold_expires_at > clock_timestamp() AS held
-                     FROM seats WHERE id = $1 AND event_id = $2 FOR UPDATE""",
-                seat_id, event_id,
+                     FROM seats WHERE id = ANY($1::bigint[]) AND event_id = $2 ORDER BY id FOR UPDATE""",
+                seat_ids, event_id,
             )
-            if seat is None:
-                raise ApiError(404, "SEAT_NOT_FOUND", "No such seat for this event")
-            if seat["status"] == "BOOKED":
-                raise ApiError(409, "SEAT_BOOKED", "Seat already sold")
-            if seat["held"]:
-                raise ApiError(409, "SEAT_HELD", "Seat temporarily held by someone else")
-            hold = await conn.fetchrow(GRANT_HOLD, seat_id, hold_id, user_id, float(settings.hold_ttl_s))
+            if len(rows) != len(seat_ids):
+                raise ApiError(404, "SEAT_NOT_FOUND", "No such seat for this show")
+            if any(row["status"] == "BOOKED" for row in rows):
+                raise ApiError(409, "SEAT_BOOKED", "Sorry, one of those seats is already sold")
+            if any(row["held"] for row in rows):
+                raise ApiError(409, "SEAT_HELD", "Sorry, someone else just picked one of those seats")
+            hold = await _grant(conn, seat_ids, hold_id, user_id)
     except BaseException:
-        await cache.drop_hold(seat_id, hold_id)  # only removes our own key
+        await cache.drop_hold(seat_ids, hold_id)  # only removes our own keys
         raise
+    await cache.publish(event_id, seat_ids, "HELD")
     return hold
 
 
-async def hold_any_seat(pool: asyncpg.Pool, cache: Cache, event_id: int, user_id: str) -> asyncpg.Record:
-    """Hold the first free seat."""
+async def hold_best_seats(pool: asyncpg.Pool, cache: Cache, event_id: int, count: int, user_id: str) -> dict:
+    """Hold the first free seats, whichever they are."""
     if await cache.is_sold_out(event_id):
         raise ApiError(409, "SOLD_OUT", "No seats available")
 
-    hold_id = uuid4()
+    hold_id, hold = uuid4(), None
     async with pool.acquire() as conn, conn.transaction():
-        await _check_seat_limit(conn, event_id, user_id)
+        await _check_seat_limit(conn, event_id, user_id, count)
         # SKIP LOCKED: instead of queueing behind another buyer for the same
         # row, step over it and take the next free seat.
-        seat_id = await conn.fetchval(
+        rows = await conn.fetch(
             """SELECT id FROM seats
                 WHERE event_id = $1
                   AND (status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at <= clock_timestamp()))
-                ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED""",
-            event_id,
+                ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED""",
+            event_id, count,
         )
-        hold = seat_id and await conn.fetchrow(
-            GRANT_HOLD, seat_id, hold_id, user_id, float(settings.hold_ttl_s)
-        )
-        if hold is None and not await conn.fetchval("SELECT EXISTS (SELECT 1 FROM events WHERE id = $1)", event_id):
-            raise ApiError(404, "EVENT_NOT_FOUND", "No such event")
+        seat_ids = [row["id"] for row in rows]
+        if len(seat_ids) == count:
+            hold = await _grant(conn, seat_ids, hold_id, user_id)
 
     if hold is None:
+        if seat_ids:
+            raise ApiError(409, "NOT_ENOUGH_SEATS", "There are not that many seats left together. Try fewer.")
         await cache.mark_sold_out(event_id)
         raise ApiError(409, "SOLD_OUT", "No seats available")
-    await cache.record_hold(hold["id"], hold_id, settings.hold_ttl_s)
+    await cache.record_hold(seat_ids, hold_id, settings.hold_ttl_s)
+    await cache.publish(event_id, seat_ids, "HELD")
     return hold
 
 
 async def release_hold(pool: asyncpg.Pool, cache: Cache, hold_id: UUID, user_id: str) -> None:
     """The buyer changed their mind."""
     async with pool.acquire() as conn, conn.transaction():
-        seat = await conn.fetchrow(
-            "SELECT id, event_id FROM seats WHERE hold_id = $1 AND held_by = $2 AND status = 'HELD' FOR UPDATE",
+        rows = await conn.fetch(
+            """SELECT id, event_id FROM seats WHERE hold_id = $1 AND held_by = $2 AND status = 'HELD'
+                ORDER BY id FOR UPDATE""",
             hold_id, user_id,
         )
-        if seat is None:
+        if not rows:
             raise ApiError(404, "HOLD_NOT_FOUND", "No such active hold")
         if await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM orders WHERE hold_id = $1 AND status = 'PENDING')", hold_id
         ):
             raise ApiError(409, "PAYMENT_IN_PROGRESS", "This hold is being paid for")
-        await conn.execute(
-            """UPDATE seats SET status = 'AVAILABLE', hold_id = NULL, held_by = NULL, hold_expires_at = NULL
-                WHERE id = $1""",
-            seat["id"],
-        )
-    await cache.drop_hold(seat["id"], hold_id)
-    await cache.seats_changed(seat["event_id"])
+        seat_ids = [row["id"] for row in rows]
+        await conn.execute(f"{FREE_SEAT} WHERE id = ANY($1::bigint[])", seat_ids)
+    await cache.drop_hold(seat_ids, hold_id)
+    await cache.seats_freed(rows[0]["event_id"], seat_ids)
 
 
 async def release_expired(pool: asyncpg.Pool, cache: Cache, batch: int = 500) -> int:
     """Put seats with expired holds back on sale. Safe to run from many workers."""
     rows = await pool.fetch(
-        """WITH expired AS (
+        f"""WITH expired AS (
                SELECT id, event_id, hold_id FROM seats
                 WHERE status = 'HELD' AND hold_expires_at <= clock_timestamp()
-                ORDER BY hold_expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-           UPDATE seats s
-              SET status = 'AVAILABLE', hold_id = NULL, held_by = NULL, hold_expires_at = NULL
-             FROM expired e WHERE s.id = e.id
-        RETURNING e.id, e.event_id, e.hold_id""",
+                ORDER BY hold_expires_at LIMIT $1 FOR UPDATE SKIP LOCKED),
+            freed AS ({FREE_SEAT} WHERE id IN (SELECT id FROM expired))
+           SELECT * FROM expired""",
         batch,
     )
+    by_event: dict[int, list[int]] = {}
     for row in rows:
-        await cache.drop_hold(row["id"], row["hold_id"])
-    for event_id in {row["event_id"] for row in rows}:
-        await cache.seats_changed(event_id)
+        await cache.drop_hold([row["id"]], row["hold_id"])
+        by_event.setdefault(row["event_id"], []).append(row["id"])
+    for event_id, seat_ids in by_event.items():
+        await cache.seats_freed(event_id, seat_ids)
     return len(rows)

@@ -1,18 +1,20 @@
 """Background worker. Run with: python -m app.worker
 
 Every second it finishes orders left behind by a crash and
-puts expired holds back on sale. Running several copies is safe.
+puts expired holds back on sale. It also keeps the demo programme filled. Running several copies is safe.
 """
 import asyncio
 import logging
 import os
+import time
 
 import asyncpg
 
 from app import metrics
 from app.cache import Cache
+from app.catalog import ensure_programme
 from app.config import settings
-from app.db import create_pool, ensure_demo_event
+from app.db import create_pool
 from app.holds import release_expired
 from app.orders import settle_abandoned
 from app.payments import MockGateway
@@ -36,6 +38,7 @@ async def update_gauges(pool: asyncpg.Pool) -> None:
 
 async def run(pool: asyncpg.Pool, cache: Cache, gateway: MockGateway, gauges: bool) -> None:
     log.info("Worker started")
+    next_programme = 0.0
     while True:
         try:
             # Orders first: a paid order must be booked before its hold can expire.
@@ -44,8 +47,9 @@ async def run(pool: asyncpg.Pool, cache: Cache, gateway: MockGateway, gauges: bo
             if released := await release_expired(pool, cache):
                 metrics.expired_holds.inc(released)
                 log.info("Released %d expired holds", released)
-            if settings.seed_demo:
-                await ensure_demo_event(pool)
+            if settings.seed_demo and time.monotonic() >= next_programme:
+                await ensure_programme(pool)
+                next_programme = time.monotonic() + 300
             if gauges:
                 await update_gauges(pool)
         except Exception:

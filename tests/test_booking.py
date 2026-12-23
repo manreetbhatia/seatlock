@@ -155,7 +155,7 @@ async def test_refund_if_seat_was_lost_before_payment_settled(api, state, monkey
     event = await api.new_event(1)
     held = (await api.hold(event, "ann")).json()
     await crash_after_charge(api, monkeypatch, event, held["hold_id"], f"lost-{event}")
-    await expire_hold(state, held["seat_id"])
+    await expire_hold(state, held["seats"][0]["seat_id"])
     bob = await api.hold(event, "bob")
     assert (await api.pay("bob", bob.json()["hold_id"], f"bob-{event}")).status_code == 201
 
@@ -170,21 +170,21 @@ async def test_refund_if_seat_was_lost_before_payment_settled(api, state, monkey
 async def test_expired_hold_cannot_be_paid_and_seat_goes_to_the_next_user(api, state):
     event = await api.new_event(1)
     held = (await api.hold(event, "ann")).json()
-    assert (await api.hold(event, "bob", held["seat_id"])).json()["error"] == "SEAT_HELD"
-    await expire_hold(state, held["seat_id"])
+    assert (await api.hold(event, "bob", held["seats"][0]["seat_id"])).json()["error"] == "SEAT_HELD"
+    await expire_hold(state, held["seats"][0]["seat_id"])
     assert (await api.pay("ann", held["hold_id"], f"late-{event}")).json()["error"] == "HOLD_EXPIRED"
-    assert (await api.hold(event, "bob", held["seat_id"])).status_code == 201
+    assert (await api.hold(event, "bob", held["seats"][0]["seat_id"])).status_code == 201
 
 
 async def test_worker_puts_expired_seats_back_on_sale(api, state):
     event = await api.new_event(1)
     held = (await api.hold(event, "ann")).json()
     assert (await api.hold(event, "bob")).json()["error"] == "SOLD_OUT"  # also caches "sold out"
-    await state.pool.execute("UPDATE seats SET hold_expires_at = now() WHERE id = $1", held["seat_id"])
+    await state.pool.execute("UPDATE seats SET hold_expires_at = now() WHERE id = $1", held["seats"][0]["seat_id"])
     # Two workers at once must not trip over each other.
     released = await asyncio.gather(*(release_expired(state.pool, state.cache) for _ in range(2)))
     assert sum(released) == 1
-    assert (await api.hold(event, "bob", held["seat_id"])).status_code == 201
+    assert (await api.hold(event, "bob", held["seats"][0]["seat_id"])).status_code == 201
 
 
 async def test_released_hold_and_wrong_user(api):

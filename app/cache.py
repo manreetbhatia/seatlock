@@ -4,7 +4,9 @@ Redis is a fast gate in front of Postgres, never the source of truth. Every key
 has a TTL, so stale data heals itself, and if Redis is down each method returns
 "don't know" and the request falls through to Postgres.
 """
+import json
 import logging
+import time
 from uuid import UUID
 
 from redis.asyncio import BlockingConnectionPool, Redis
@@ -14,12 +16,27 @@ from app.config import settings
 
 log = logging.getLogger(__name__)
 
+# Take the keys of a whole group, or none of them. For one seat this is exactly
+# SET key value NX EX; the script extends that to several keys in one atomic step.
+TAKE_ALL = """
+for _, key in ipairs(KEYS) do
+  if redis.call('EXISTS', key) == 1 then return 0 end
+end
+for _, key in ipairs(KEYS) do redis.call('SET', key, ARGV[1], 'EX', ARGV[2]) end
+return 1
+"""
 # Delete or extend a hold only if it is still ours. A plain GET then DEL could
 # delete a hold that someone else took in between; a Lua script runs atomically.
-DELETE_IF_MINE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
-EXTEND_IF_MINE = (
-    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('EXPIRE', KEYS[1], ARGV[2]) end return 0"
-)
+DELETE_IF_MINE = """
+for _, key in ipairs(KEYS) do
+  if redis.call('GET', key) == ARGV[1] then redis.call('DEL', key) end
+end
+"""
+EXTEND_IF_MINE = """
+for _, key in ipairs(KEYS) do
+  if redis.call('GET', key) == ARGV[1] then redis.call('EXPIRE', key, ARGV[2]) end
+end
+"""
 
 # Token bucket: a bucket holds up to `burst` tokens and refills at `rate` per
 # second. Each request takes one. Returns 0 if allowed, else seconds to wait.
@@ -70,17 +87,18 @@ return {ticket, admitted}
 
 SOLD_OUT_TTL_S = 2
 AVAILABILITY_TTL_S = 1
+VIEWER_TTL_S = 15
 
 
-def _hold_key(seat_id: int) -> str:
-    return f"hold:seat:{seat_id}"
+def _hold_keys(seat_ids: list[int]) -> list[str]:
+    return [f"hold:seat:{seat_id}" for seat_id in seat_ids]
 
 
 class Cache:
     def __init__(self) -> None:
         self.redis = Redis(
             connection_pool=BlockingConnectionPool.from_url(
-                settings.redis_url, max_connections=50, timeout=5,
+                settings.redis_url, max_connections=settings.redis_pool_size, timeout=5,
                 socket_connect_timeout=1, socket_timeout=2, decode_responses=True,
             )
         )
@@ -96,24 +114,46 @@ class Cache:
             return None
 
     # --- seat holds -------------------------------------------------------
-    async def try_hold(self, seat_id: int, hold_id: UUID, ttl_s: int) -> bool:
-        """False only if someone else certainly holds the seat."""
-        key = _hold_key(seat_id)
-        try:
-            return bool(await self.redis.set(key, str(hold_id), nx=True, ex=ttl_s))
-        except (RedisError, OSError) as exc:
-            log.warning("Redis unavailable, falling back to Postgres: %r", exc)
-            return True  # let Postgres decide
+    async def try_hold(self, seat_ids: list[int], hold_id: UUID, ttl_s: int) -> bool:
+        """False only if someone else certainly holds one of the seats."""
+        taken = await self._run(self.redis.eval(TAKE_ALL, len(seat_ids), *_hold_keys(seat_ids), str(hold_id), ttl_s))
+        return taken is None or bool(taken)  # None: Redis is down, so let Postgres decide
 
-    async def record_hold(self, seat_id: int, hold_id: UUID, ttl_s: int) -> None:
+    async def record_hold(self, seat_ids: list[int], hold_id: UUID, ttl_s: int) -> None:
         """Mirror a hold that Postgres has already granted."""
-        await self._run(self.redis.set(_hold_key(seat_id), str(hold_id), ex=ttl_s))
+        async def write():
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for key in _hold_keys(seat_ids):
+                    pipe.set(key, str(hold_id), ex=ttl_s)
+                await pipe.execute()
+        await self._run(write())
 
-    async def extend_hold(self, seat_id: int, hold_id: UUID, ttl_s: int) -> None:
-        await self._run(self.redis.eval(EXTEND_IF_MINE, 1, _hold_key(seat_id), str(hold_id), ttl_s))
+    async def extend_hold(self, seat_ids: list[int], hold_id: UUID, ttl_s: int) -> None:
+        await self._run(self.redis.eval(EXTEND_IF_MINE, len(seat_ids), *_hold_keys(seat_ids), str(hold_id), ttl_s))
 
-    async def drop_hold(self, seat_id: int, hold_id: UUID) -> None:
-        await self._run(self.redis.eval(DELETE_IF_MINE, 1, _hold_key(seat_id), str(hold_id)))
+    async def drop_hold(self, seat_ids: list[int], hold_id: UUID) -> None:
+        await self._run(self.redis.eval(DELETE_IF_MINE, len(seat_ids), *_hold_keys(seat_ids), str(hold_id)))
+
+    # --- live updates -----------------------------------------------------
+    async def publish(self, event_id: int, seat_ids: list[int], status: str) -> None:
+        """Tell every API process, and through them every open seat map (app/live.py)."""
+        await self._run(self.redis.publish(f"live:{event_id}", json.dumps({"ids": seat_ids, "status": status})))
+
+    async def count_viewers(self, event_id: int, connections: list[str]) -> int | None:
+        """Refresh our own viewers and count everyone's. Crashed servers' viewers fade out."""
+        async def count():
+            now, key = time.time(), f"viewers:{event_id}"
+            async with self.redis.pipeline(transaction=False) as pipe:
+                if connections:
+                    pipe.zadd(key, dict.fromkeys(connections, now))
+                pipe.zremrangebyscore(key, 0, now - VIEWER_TTL_S)
+                pipe.expire(key, VIEWER_TTL_S * 2)
+                pipe.zcard(key)
+                return (await pipe.execute())[-1]
+        return await self._run(count())
+
+    async def drop_viewer(self, event_id: int, connection: str) -> None:
+        await self._run(self.redis.zrem(f"viewers:{event_id}", connection))
 
     # --- per-event caches -------------------------------------------------
     async def is_sold_out(self, event_id: int) -> bool:
@@ -129,14 +169,20 @@ class Cache:
     async def set_available(self, event_id: int, count: int) -> None:
         await self._run(self.redis.set(f"event:{event_id}:available", count, ex=AVAILABILITY_TTL_S))
 
-    async def get_seat_map(self, event_id: int) -> str | None:
-        return await self._run(self.redis.get(f"event:{event_id}:seats"))
+    async def cached(self, name: str, ttl_s: int, load):
+        """Return JSON text from Redis, or load it and keep it for ttl_s seconds."""
+        body = await self._run(self.redis.get(f"cache:{name}"))
+        if body is None:
+            value = await load()
+            if value is None:
+                return None
+            body = json.dumps(value)
+            await self._run(self.redis.set(f"cache:{name}", body, ex=ttl_s))
+        return body
 
-    async def set_seat_map(self, event_id: int, body: str) -> None:
-        await self._run(self.redis.set(f"event:{event_id}:seats", body, ex=1))
-
-    async def seats_changed(self, event_id: int) -> None:
+    async def seats_freed(self, event_id: int, seat_ids: list[int]) -> None:
         await self._run(self.redis.delete(f"event:{event_id}:sold_out", f"event:{event_id}:available"))
+        await self.publish(event_id, seat_ids, "AVAILABLE")
 
     # --- limits and the waiting room ---------------------------------------
     async def seconds_until_allowed(self, name: str, rate: float, burst: int) -> int:

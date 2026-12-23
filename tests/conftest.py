@@ -48,9 +48,9 @@ class Api:
     async def seat_ids(self, event_id: int) -> list[int]:
         return [s["seat_id"] for s in (await self.client.get(f"/events/{event_id}/seats")).json()]
 
-    async def hold(self, event_id: int, user: str, seat_id: int | None = None):
+    async def hold(self, event_id: int, user: str, *seat_ids: int, count: int = 1):
         return await self.client.post(
-            f"/events/{event_id}/holds", json={"seat_id": seat_id}, headers=login(user))
+            f"/events/{event_id}/holds", json={"seat_ids": list(seat_ids) or None, "count": count}, headers=login(user))
 
     async def pay(self, user: str, hold_id: str, key: str, card: str = "tok_visa"):
         return await self.client.post(

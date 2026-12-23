@@ -3,221 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SeatLock</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%231f6f5c'/></svg>">
-<style>
-:root { color-scheme: light dark; --bg:#f6f5f2; --panel:#fff; --ink:#1d2327; --soft:#5c666e; --line:#d9d8d2;
-  --free:#fff; --mine:#1f6f5c; --held:#f1c36b; --sold:#c9cbc8; --bad:#a63a2b; }
-@media (prefers-color-scheme: dark) { :root { --bg:#15191c; --panel:#1e2428; --ink:#eceae4; --soft:#a3adb3; --line:#374047;
-  --free:#2a3237; --mine:#3a9c83; --held:#b98a34; --sold:#454c50; --bad:#e58a7b; } }
-* { box-sizing: border-box; }
-body { margin:0; font:16px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--ink); }
-[hidden] { display:none !important; }
-header { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; padding:14px 20px; border-bottom:1px solid var(--line); }
-header strong { font-size:1.2rem; } header .who { margin-left:auto; color:var(--soft); }
-main { max-width:1020px; margin:0 auto; padding:24px 20px; display:grid; gap:28px; grid-template-columns:minmax(0,1fr) 300px; }
-@media (max-width:800px) { main { grid-template-columns:minmax(0,1fr); } }
-button,input,select { font:inherit; color:inherit; border:1px solid var(--line); border-radius:6px; background:var(--panel); padding:7px 12px; }
-button { cursor:pointer; } button:disabled { cursor:default; opacity:.6; }
-button.primary { background:var(--mine); border-color:var(--mine); color:#fff; }
-:focus-visible { outline:3px solid var(--held); outline-offset:2px; }
-.stage { text-align:center; color:var(--soft); border-bottom:3px solid var(--line); border-radius:0 0 50% 50%/0 0 18px 18px; padding-bottom:8px; margin:18px 0 22px; }
-#seats { display:grid; grid-template-columns:repeat(10,minmax(0,1fr)); gap:7px; }
-.seat { padding:0; aspect-ratio:1; font-size:.82rem; background:var(--free); }
-.seat.HELD,.seat.BOOKED { opacity:1; color:#1d2327; } .seat.HELD { background:var(--held); }
-.seat.BOOKED { background:var(--sold); color:var(--soft); text-decoration:line-through; }
-.seat.mine { opacity:1; background:var(--mine); color:#fff; border-color:var(--mine); text-decoration:none; }
-.key { display:flex; flex-wrap:wrap; gap:6px 16px; margin-top:16px; color:var(--soft); font-size:.88rem; }
-.key i { display:inline-block; width:13px; height:13px; border:1px solid var(--line); border-radius:3px; margin-right:6px; vertical-align:-1px; }
-aside h2 { font-size:1rem; margin:0 0 8px; } aside section { margin-bottom:28px; }
-.mySeat { border-top:1px solid var(--line); padding:10px 0; } .mySeat div { display:flex; justify-content:space-between; }
-.mySeat .actions { justify-content:start; flex-wrap:wrap; gap:6px; margin-top:8px; } .mySeat button { padding:4px 10px; font-size:.9rem; }
-.time { font-variant-numeric:tabular-nums; } .soft { color:var(--soft); font-size:.9rem; }
-form { display:grid; gap:10px; max-width:320px; } form .row { display:flex; gap:8px; flex-wrap:wrap; }
-#message { min-height:1.5em; margin:0 0 6px; } #message.bad { color:var(--bad); }
-#queue { padding:40px 0; } #queue b { font-size:1.6rem; display:block; }
-</style>
+<title>SeatLock: movies, concerts and more</title>
+<meta name="description" content="Book movie, concert, comedy and sports seats on a live seat map. A demo project.">
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header>
-  <strong>SeatLock</strong>
-  <label class="soft">Event <select id="events"></select></label>
-  <span class="who" id="who"></span>
-  <button id="logout" hidden>Log out</button>
+  <a class="logo" href="#/"><img src="/static/icon.svg" alt="" width="30" height="30">SeatLock</a>
+  <input id="search" type="search" placeholder="Search movies, concerts, comedy, sports" aria-label="Search">
+  <nav><a href="#/bookings">My bookings</a><button id="account" class="ghost"></button></nav>
 </header>
-<main>
-  <div>
-    <p id="message" role="status"></p>
-    <section id="login">
-      <h1>Log in to pick a seat</h1>
-      <form id="loginForm">
-        <label>Username <input name="username" autocomplete="username" required pattern="[A-Za-z0-9_\-]{3,30}" title="3 to 30 letters, numbers, - or _"></label>
-        <label>Password <input name="password" type="password" autocomplete="current-password" required minlength="8"></label>
-        <div class="row"><button class="primary" value="login">Log in</button><button value="register">Create account</button></div>
-        <button type="button" id="guest">Try it as a guest</button>
-      </form>
-    </section>
-    <section id="queue" hidden><b id="queueText"></b><p class="soft">Keep this page open. You keep your place if you refresh.</p></section>
-    <section id="map" hidden>
-      <div class="stage">Stage</div>
-      <div id="seats"></div>
-      <div class="key"><span><i style="background:var(--free)"></i>Free</span><span><i style="background:var(--mine)"></i>Yours</span>
-        <span><i style="background:var(--held)"></i>Held by someone else</span><span><i style="background:var(--sold)"></i>Sold</span></div>
-    </section>
-  </div>
-  <aside>
-    <section id="mine" hidden><h2>Your seats</h2><div id="myList"></div></section>
-    <section><h2>See the locking work</h2>
-      <p class="soft">Open this page in a second window, log in there as another guest, and click the same seat in both. Only one of you gets it.</p></section>
-  </aside>
-</main>
-<script>
-const $ = id => document.getElementById(id);
-const ENDED = ['HOLD_EXPIRED', 'PAYMENT_FAILED', 'SEAT_LOST', 'TOO_MANY_ATTEMPTS'];
-// sessionStorage is separate for each tab, so two tabs can be two different buyers.
-let token = sessionStorage.token || '', name_ = sessionStorage.name || '', eventId = +location.hash.slice(1) || null, admitted = false, mine = [], busy = false;
-let mySeatsAt = 0;
-// One key per payment attempt. Retrying the same attempt reuses it, so it can never charge twice.
-const keys = JSON.parse(sessionStorage.keys || '{}');
-const saveKeys = () => sessionStorage.keys = JSON.stringify(keys);
-
-function say(text, bad = false) { $('message').textContent = text; $('message').className = bad ? 'bad' : ''; }
-const rupees = paise => '₹' + (paise / 100).toLocaleString('en-IN');
-
-async function api(method, path, body, headers = {}) {
-  const res = await fetch(path, { method, body: body && JSON.stringify(body),
-    headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }), ...headers } });
-  const data = res.status === 204 ? null : await res.json();
-  if (res.ok) return data;
-  if (res.status === 401 && token) logout();
-  const error = new Error(data.message || 'Please check what you entered');
-  error.code = data.error;
-  throw error;
-}
-
-function logout() { token = ''; mine = []; admitted = false; sessionStorage.clear(); show(); }
-function show() {
-  $('login').hidden = !!token; $('logout').hidden = !token; $('who').textContent = token ? name_ : '';
-  $('queue').hidden = !token || admitted; $('map').hidden = !!token && !admitted; $('mine').hidden = !token;
-}
-async function enter(kind, username, password) {
-  try {
-    token = (await api('POST', '/auth/' + kind, { username, password })).access_token;
-    name_ = username; sessionStorage.token = token; sessionStorage.name = name_;
-    say(''); await refresh();
-  } catch (e) { say(e.message, true); }
-}
-$('loginForm').addEventListener('submit', e => {
-  e.preventDefault(); const f = e.target;
-  enter(e.submitter?.value || 'login', f.username.value, f.password.value);
-});
-$('guest').addEventListener('click', () => enter('register', 'guest-' + crypto.getRandomValues(new Uint32Array(1))[0], [...crypto.getRandomValues(new Uint32Array(4))].join('-')));
-$('logout').addEventListener('click', logout);
-$('events').addEventListener('change', () => { eventId = +$('events').value; location.hash = eventId; admitted = false; $('seats').replaceChildren(); refresh(); });
-
-async function loadEvents() {
-  const events = await api('GET', '/events');
-  $('events').replaceChildren(...events.map(e => new Option(e.name, e.event_id)));
-  if (!events.some(e => e.event_id === eventId)) eventId = events[0]?.event_id ?? null;
-  $('events').value = eventId;
-}
-
-async function refresh() {
-  if (!eventId) return;
-  const shown = eventId;
-  if (token && !admitted) {
-    const place = await api('POST', `/events/${shown}/queue`);
-    if (shown !== eventId) return;
-    admitted = place.admitted;
-    $('queueText').textContent = place.ahead ? `${place.ahead} people ahead of you, about ${place.wait_s + 1} s` : 'You are next';
-  }
-  const [seats, my] = await Promise.all([api('GET', `/events/${shown}/seats`), token ? api('GET', `/me/seats?event_id=${shown}`) : []]);
-  if (shown !== eventId) return;
-  mine = my; mySeatsAt = Date.now();
-  drawSeats(seats); drawMine(); show();
-}
-
-function drawSeats(seats) {
-  const own = new Set(mine.map(s => s.seat_id)), grid = $('seats');
-  if (grid.children.length !== seats.length) grid.replaceChildren(...seats.map(s => {
-    const b = document.createElement('button');
-    b.textContent = s.seat; b.addEventListener('click', () => hold(s)); return b;
-  }));
-  seats.forEach((s, i) => {
-    const b = grid.children[i], isMine = own.has(s.seat_id);
-    b.className = `seat ${s.status}${isMine ? ' mine' : ''}`;
-    b.disabled = !token || isMine || s.status !== 'AVAILABLE';
-    b.setAttribute('aria-label', `Seat ${s.seat}, ${isMine ? 'yours' : { AVAILABLE: 'free, ' + rupees(s.price_paise), HELD: 'held by someone else', BOOKED: 'sold' }[s.status]}`);
-  });
-}
-
-async function act(work) {
-  if (busy) return;
-  busy = true;
-  try { await work(); } catch (e) { say(e.message, true); }
-  busy = false;
-  await refresh().catch(() => {});
-}
-const hold = seat => act(async () => {
-  await api('POST', `/events/${eventId}/holds`, { seat_id: seat.seat_id });
-  say(`Seat ${seat.seat} is yours for 5 minutes. Pay to keep it.`);
-});
-const release = seat => act(async () => { await api('DELETE', `/holds/${seat.hold_id}`); say(`You gave back seat ${seat.seat}.`); });
-
-const pay = (seat, card) => act(async () => {
-  const slot = seat.hold_id + card;
-  keys[slot] ??= 'web-' + [...crypto.getRandomValues(new Uint32Array(4))].join('-'); saveKeys();
-  try {
-    await api('POST', '/orders', { hold_id: seat.hold_id, card_token: card }, { 'Idempotency-Key': keys[slot] });
-    say(`Seat ${seat.seat} is booked.`);
-  } catch (e) {
-    if (ENDED.includes(e.code)) { delete keys[slot]; saveKeys(); } // this attempt is over, so the next one needs a new key
-    throw e;
-  }
-});
-
-let drawn = '';
-function drawMine() {
-  // Rebuilding the buttons every second would swallow clicks and keyboard focus.
-  const now = JSON.stringify(mine.map(s => [s.hold_id, s.status, s.expires_at]));
-  if (now === drawn && $('myList').children.length) {
-    const times = $('myList').querySelectorAll('[data-left]');
-    mine.filter(s => s.status === 'HELD').forEach((s, i) => times[i].dataset.left = s.seconds_left);
-    return tick();
-  }
-  drawn = now;
-  $('myList').replaceChildren(...(mine.length ? mine.map(seat => {
-    const box = document.createElement('div'); box.className = 'mySeat';
-    const top = document.createElement('div'), label = document.createElement('span'), right = document.createElement('span');
-    label.textContent = `Seat ${seat.seat}, ${rupees(seat.price_paise)}`; right.className = 'time';
-    top.append(label, right); box.append(top);
-    if (seat.status === 'BOOKED') right.textContent = 'Booked';
-    else {
-      right.dataset.left = seat.seconds_left;
-      const actions = document.createElement('div'); actions.className = 'actions';
-      const add = (text, run, cls = '') => { const b = document.createElement('button'); b.textContent = text; b.className = cls; b.addEventListener('click', run); actions.append(b); };
-      add('Pay', () => pay(seat, 'tok_visa'), 'primary');
-      add('Try a declined card', () => pay(seat, 'tok_decline'));
-      add('Give back', () => release(seat));
-      box.append(actions);
-    }
-    return box;
-  }) : [Object.assign(document.createElement('p'), { className: 'soft', textContent: 'None yet. Click a free seat to hold it.' })]));
-  tick();
-}
-function tick() {
-  for (const el of document.querySelectorAll('[data-left]')) {
-    const left = Math.max(0, Math.round(el.dataset.left - (Date.now() - mySeatsAt) / 1000));
-    el.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
-  }
-}
-async function start() {
-  await loadEvents(); show(); await refresh();
-}
-start().catch(e => say(e.message, true));
-setInterval(tick, 250);
-setInterval(() => { if (!busy && !document.hidden) refresh().catch(() => {}); }, 1000);
-setInterval(() => loadEvents().catch(() => {}), 15000);
-</script>
+<main id="page"></main>
+<footer>SeatLock is a demo project. The shows are made up and no real money is taken.
+  <a href="https://github.com/manreetbhatia/seatlock">Source code</a> <a href="/docs">API</a></footer>
+<div id="toast" role="status"></div>
+<dialog id="login" aria-labelledby="loginTitle">
+  <form method="dialog">
+    <h2 id="loginTitle">Log in to book</h2>
+    <button type="button" class="primary wide" id="guest">Continue as a guest</button>
+    <p class="or">or use an account</p>
+    <label>Username<input name="username" autocomplete="username" pattern="[A-Za-z0-9_\-]{3,30}" title="3 to 30 letters, numbers, - or _" required></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" minlength="8" required></label>
+    <p class="error" id="loginError" role="alert"></p>
+    <div class="row"><button class="primary" value="login">Log in</button><button value="register">Create account</button>
+      <button type="button" class="ghost" id="closeLogin">Cancel</button></div>
+  </form>
+</dialog>
+<script type="module" src="/static/app.js"></script>
 </body>
 </html>

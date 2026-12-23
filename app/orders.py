@@ -9,7 +9,7 @@ A crash between any two steps leaves a PENDING order, which the client's retry o
 the background worker finishes. The order id identifies the payment at the
 gateway, so repeating step 3 never charges twice.
 
-Lock order is always seat, then order. Keeping it the same everywhere is what
+Lock order is always seats (by id), then order. Keeping it the same everywhere is what
 prevents deadlocks.
 """
 import asyncio
@@ -44,14 +44,14 @@ async def checkout(
         return saved, True
 
     try:
-        order = await _create_or_resume_order(pool, user_id, key, hold_id)
+        order, seat_ids = await _create_or_resume_order(pool, user_id, key, hold_id)
     except ApiError:
         # Nothing was charged, so forget the key and let the client try it again.
         await pool.execute(
             "DELETE FROM idempotency_keys WHERE user_id = $1 AND key = $2 AND response_code IS NULL", user_id, key
         )
         raise
-    await cache.extend_hold(order["seat_id"], hold_id, settings.stale_after_s + SETTLE_MARGIN_S)
+    await cache.extend_hold(seat_ids, hold_id, settings.stale_after_s + SETTLE_MARGIN_S)
 
     try:
         captured = await asyncio.wait_for(gateway.charge(order, card_token), settings.payment_timeout_s)
@@ -100,19 +100,20 @@ async def _claim_key(pool: asyncpg.Pool, user_id: str, key: str, request_hash: s
 
 async def _create_or_resume_order(
     pool: asyncpg.Pool, user_id: str, key: str, hold_id: UUID
-) -> asyncpg.Record:
+) -> tuple[asyncpg.Record, list[int]]:
     async with pool.acquire() as conn, conn.transaction():
         order = await conn.fetchrow("SELECT * FROM orders WHERE user_id = $1 AND idempotency_key = $2", user_id, key)
         if order:  # an earlier attempt with this key crashed or timed out
-            return order
+            rows = await conn.fetch("SELECT seat_id FROM order_seats WHERE order_id = $1", order["id"])
+            return order, [row["seat_id"] for row in rows]
 
-        seat = await conn.fetchrow(
-            """SELECT id, price_paise, status, hold_expires_at > clock_timestamp() AS active
-                 FROM seats WHERE hold_id = $1 AND held_by = $2 FOR UPDATE""",
+        seats = await conn.fetch(
+            """SELECT id, event_id, price_paise, status = 'HELD' AND hold_expires_at <= clock_timestamp() AS expired
+                 FROM seats WHERE hold_id = $1 AND held_by = $2 ORDER BY id FOR UPDATE""",
             hold_id, user_id,
         )
-        if seat is None or (seat["status"] == "HELD" and not seat["active"]):
-            raise ApiError(409, "HOLD_EXPIRED", "Your hold has expired. Please pick a seat again.")
+        if not seats or any(seat["expired"] for seat in seats):
+            raise ApiError(409, "HOLD_EXPIRED", "Your hold has expired. Please pick your seats again.")
         earlier = await conn.fetchrow(
             """SELECT count(*) AS attempts, count(*) FILTER (WHERE status IN ('PENDING', 'CONFIRMED')) AS live
                  FROM orders WHERE hold_id = $1""",
@@ -122,19 +123,24 @@ async def _create_or_resume_order(
             raise ApiError(409, "ALREADY_ORDERED", "This hold has already been paid for or is being paid for")
         if earlier["attempts"] >= settings.max_payment_attempts:
             # Each attempt tops up the hold, so without a cap a seat could be kept forever.
-            raise ApiError(409, "TOO_MANY_ATTEMPTS", "Too many failed payments. Please pick a seat again.")
+            raise ApiError(409, "TOO_MANY_ATTEMPTS", "Too many failed payments. Please pick your seats again.")
 
         order = await conn.fetchrow(
-            """INSERT INTO orders (id, user_id, seat_id, hold_id, idempotency_key, amount_paise, settle_after)
+            """INSERT INTO orders (id, user_id, event_id, hold_id, idempotency_key, amount_paise, settle_after)
                VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp() + make_interval(secs => $7)) RETURNING *""",
-            uuid4(), user_id, seat["id"], hold_id, key, seat["price_paise"], float(settings.stale_after_s),
+            uuid4(), user_id, seats[0]["event_id"], hold_id, key, sum(seat["price_paise"] for seat in seats),
+            float(settings.stale_after_s),
+        )
+        seat_ids = [seat["id"] for seat in seats]
+        await conn.execute(
+            "INSERT INTO order_seats (order_id, seat_id) SELECT $1, unnest($2::bigint[])", order["id"], seat_ids
         )
         await conn.execute(
             """UPDATE seats SET hold_expires_at = GREATEST(hold_expires_at, $2::timestamptz + make_interval(secs => $3))
-                WHERE id = $1""",
-            seat["id"], order["settle_after"], float(SETTLE_MARGIN_S),
+                WHERE id = ANY($1::bigint[])""",
+            seat_ids, order["settle_after"], float(SETTLE_MARGIN_S),
         )
-        return order
+        return order, seat_ids
 
 
 async def settle(
@@ -145,21 +151,25 @@ async def settle(
     captured is None when the gateway has no record of a payment.
     """
     async with pool.acquire() as conn, conn.transaction():
-        seat = await conn.fetchrow(
-            "SELECT s.* FROM seats s JOIN orders o ON o.seat_id = s.id WHERE o.id = $1 FOR UPDATE OF s", order_id
+        seats = await conn.fetch(
+            """SELECT s.* FROM seats s JOIN order_seats os ON os.seat_id = s.id
+                WHERE os.order_id = $1 ORDER BY s.id FOR UPDATE OF s""", order_id
         )
+        seat_ids = [seat["id"] for seat in seats]
         order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
 
         if order["status"] == "PENDING":
-            if captured and seat["status"] == "HELD" and seat["hold_id"] == order["hold_id"]:
+            still_held = all(s["status"] == "HELD" and s["hold_id"] == order["hold_id"] for s in seats)
+            if captured and still_held:
                 status, response = "CONFIRMED", (201, {
-                    "order_id": str(order_id), "status": "CONFIRMED", "event_id": seat["event_id"],
-                    "seat_id": seat["id"], "seat": seat["label"], "amount_paise": order["amount_paise"],
+                    "order_id": str(order_id), "status": "CONFIRMED", "event_id": order["event_id"],
+                    "seats": [seat["label"] for seat in seats], "amount_paise": order["amount_paise"],
                 })
                 await conn.execute(
-                    "UPDATE seats SET status = 'BOOKED', hold_expires_at = NULL WHERE id = $1", seat["id"]
+                    "UPDATE seats SET status = 'BOOKED', hold_expires_at = NULL WHERE id = ANY($1::bigint[])", seat_ids
                 )
-            elif captured:  # paid, but the hold ran out and the seat is gone
+                await conn.execute("UPDATE order_seats SET confirmed = true WHERE order_id = $1", order_id)
+            elif captured:  # paid, but the hold ran out and a seat is gone
                 status, response = "REFUND_DUE", (409, {
                     "error": "SEAT_LOST", "message": "The hold expired during payment. Your card is being refunded."})
             else:
@@ -187,7 +197,8 @@ async def settle(
         )
 
     if status == "CONFIRMED":
-        await cache.drop_hold(seat["id"], order["hold_id"])
+        await cache.drop_hold(seat_ids, order["hold_id"])
+        await cache.publish(order["event_id"], seat_ids, "BOOKED")
     elif status == "REFUND_DUE":
         await refund(pool, gateway, order)
     return response

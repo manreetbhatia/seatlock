@@ -15,6 +15,7 @@ services:
       - { key: ADMIN_PASSWORD, generateValue: true }   # read it in the Render dashboard
       - { key: API_WORKERS, value: "1" }
       - { key: RUN_WORKER_IN_API, value: "true" }      # free plans have no separate worker
+      - { key: REDIS_POOL_SIZE, value: "20" }        # the free plan allows 50 connections
       - { key: METRICS_ENABLED, value: "false" }       # /metrics would be public
       - { key: CLIENT_IP_HEADER, value: CF-Connecting-IP }
   - type: keyvalue

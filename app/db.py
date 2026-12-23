@@ -1,31 +1,49 @@
 import json
+import logging
 from pathlib import Path
 
 import asyncpg
 
 from app.config import settings
 
-SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
+log = logging.getLogger(__name__)
+MIGRATIONS = Path(__file__).parent / "migrations"
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
     await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
 
 
+async def migrate(conn: asyncpg.Connection) -> None:
+    """Run each migration file once, in order. All or nothing: Postgres can roll back DDL."""
+    async with conn.transaction():
+        # Several processes start together; only one may migrate at a time.
+        await conn.execute("SELECT pg_advisory_xact_lock(727001)")
+        await conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY)")
+        done = {row["name"] for row in await conn.fetch("SELECT name FROM schema_migrations")}
+        for file in sorted(MIGRATIONS.glob("*.sql")):
+            if file.name not in done:
+                log.info("Applying migration %s", file.name)
+                await conn.execute(file.read_text())
+                await conn.execute("INSERT INTO schema_migrations VALUES ($1)", file.name)
+
+
 async def create_pool() -> asyncpg.Pool:
-    pool = await asyncpg.create_pool(
+    # Migrate first: pooled connections must not remember the old table shapes.
+    conn = await asyncpg.connect(settings.database_url)
+    try:
+        await migrate(conn)
+    finally:
+        await conn.close()
+    return await asyncpg.create_pool(
         settings.database_url, min_size=2, max_size=settings.db_pool_size, init=_init_connection
     )
-    async with pool.acquire() as conn, conn.transaction():
-        # Several API processes start together; only one may create tables at a time.
-        await conn.execute("SELECT pg_advisory_xact_lock(727001)")
-        await conn.execute(SCHEMA)
-    return pool
 
 
 async def create_event(
     conn: asyncpg.Connection, name: str, seats: int, price_paise: int, queue_rate: int | None = None
 ) -> int:
+    """A plain event with one price, ten seats to a row."""
     event_id = await conn.fetchval(
         "INSERT INTO events (name, queue_rate) VALUES ($1, $2) RETURNING id", name, queue_rate
     )
@@ -37,16 +55,3 @@ async def create_event(
         event_id, seats, price_paise,
     )
     return event_id
-
-
-async def ensure_demo_event(pool: asyncpg.Pool) -> None:
-    """Keep one event on sale, so the public demo is never sold out for good."""
-    async with pool.acquire() as conn, conn.transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock(727002)")
-        latest = await conn.fetchrow("SELECT id FROM events WHERE name LIKE 'Demo Concert%' ORDER BY id DESC LIMIT 1")
-        if latest and await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM seats WHERE event_id = $1 AND status <> 'BOOKED')", latest["id"]
-        ):
-            return
-        number = await conn.fetchval("SELECT count(*) + 1 FROM events WHERE name LIKE 'Demo Concert%'")
-        await create_event(conn, f"Demo Concert {number}", 50, 49900)

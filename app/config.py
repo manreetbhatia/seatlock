@@ -19,6 +19,8 @@ class Settings:
     database_url: str = env("DATABASE_URL", "postgresql://tickets:tickets@localhost:5432/tickets")
     redis_url: str = env("REDIS_URL", "redis://localhost:6379/0")
     db_pool_size: int = env("DB_POOL_SIZE", 15, int)  # per API process
+    redis_pool_size: int = env("REDIS_POOL_SIZE", 50, int)
+    max_live_connections: int = env("MAX_LIVE_CONNECTIONS", 2000, int)  # open seat maps, per process
 
     # --- login and limits
     jwt_secret: str = env("JWT_SECRET", DEV_SECRET)

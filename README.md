@@ -2,24 +2,29 @@
 
 [![CI](https://github.com/manreetbhatia/seatlock/actions/workflows/ci.yml/badge.svg)](https://github.com/manreetbhatia/seatlock/actions/workflows/ci.yml)
 
-A ticket booking backend that never sells a seat twice or charges a buyer twice,
-even when thousands of people click at the same moment.
+A movie and event booking site with a live seat map. It never sells a seat twice or
+charges a buyer twice, even when thousands of people click at the same moment.
 
 **[Live demo](https://seatlock-3npx.onrender.com)** (free hosting, so the first visit can take about a minute to wake up)
 
-**Stack:** Python, FastAPI, PostgreSQL, Redis, Docker, Prometheus, Grafana, k6, GitHub Actions
+**Stack:** Python, FastAPI, WebSockets, PostgreSQL, Redis, Docker, Prometheus, Grafana, k6, GitHub Actions
 
 **Result:** 2,000 users compete for 50 seats, and every run ends with exactly 50
 bookings and 50 charges. See the [load test results](#load-test-results).
 
-![Seat map](docs/seat-map.png)
+![Home page](docs/home.png)
+
+![Live seat map](docs/seat-map.png)
+
+The shows are invented, and the posters were drawn for this project.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    U[Browser / k6] --> API[FastAPI<br/>4 processes]
-    API -->|"1. rate limit, waiting room,<br/>SET NX EX hold"| R[(Redis)]
+    U[Browser / k6] <-->|"HTTP and WebSocket"| API[FastAPI<br/>4 processes]
+    API -->|"1. rate limit, waiting room,<br/>seat holds"| R[(Redis)]
+    R -.->|"live seat changes<br/>(pub/sub)"| API
     API -->|"2. SELECT ... FOR UPDATE"| PG[(PostgreSQL<br/>source of truth)]
     API -->|"3. pay, once per order"| PAY[Simulated<br/>payment gateway]
     W[Background worker] -->|release expired holds,<br/>finish crashed orders| PG
@@ -39,13 +44,13 @@ sequenceDiagram
     participant R as Redis
     participant P as Postgres
     participant M as Payment gateway
-    C->>A: POST /events/1/holds {seat_id}
-    A->>R: SET hold:seat:12 NX EX 300
-    Note over A,R: Key exists? Reply 409 "Seat temporarily held"
-    A->>P: Lock row, check, set HELD
+    C->>A: POST /events/1/holds {seat_ids}
+    A->>R: Take every seat's key, or none (5 min)
+    Note over A,R: Any key taken? Reply 409
+    A->>P: Lock rows in id order, check, set HELD
     A-->>C: 201 hold_id
     C->>A: POST /orders + Idempotency-Key
-    A->>P: Claim key, lock seat, create PENDING order
+    A->>P: Claim key, lock seats, create PENDING order
     A->>M: Charge (no database lock held)
     A->>P: Set BOOKED + CONFIRMED + save response
     A-->>C: 201 order
@@ -63,7 +68,7 @@ docker compose --profile full up -d --build --wait
 
 | Address | What it is |
 |---|---|
-| http://localhost:8000 | Seat map. Open it in two windows and fight over a seat |
+| http://localhost:8000 | The site. Open the same show in two windows and fight over a seat |
 | http://localhost:8000/docs | Interactive API docs |
 | http://localhost:3000/d/seatlock | Live Grafana dashboard |
 
@@ -85,7 +90,7 @@ pip install -r requirements-dev.txt
 docker compose --profile full stop api worker   # if they are running
 docker compose up -d --wait          # just Postgres and Redis
 
-pytest                               # 29 tests: races, retries, crashes, refunds
+pytest                               # 39 tests: races, retries, crashes, refunds, live updates, migration
 python -m scripts.race_demo          # see the double-booking bug, then three fixes
 python -m app.serve                  # the API, in one terminal
 python -m app.worker                 # the worker, in another
@@ -97,12 +102,15 @@ python -m app.worker                 # the worker, in another
 |---|---|
 | `POST /auth/register`, `POST /auth/login` | Get a login token |
 | `POST /events` | Create an event (admin only; set `ADMIN_PASSWORD` to create the admin) |
-| `GET /events`, `GET /events/{id}/seats` | Events, and every seat with its status |
+| `GET /titles`, `GET /titles/{slug}` | What is on, and its shows with seats left |
+| `GET /events/{id}/seats` | Every seat of one show with its status |
+| `WebSocket /events/{id}/live` | Seat changes and viewer count, pushed as they happen |
 | `GET /events/{id}/availability` | Free seat count, cached for 1 second |
 | `POST /events/{id}/queue` | Join the waiting room, or see your place |
-| `POST /events/{id}/holds` | Hold `seat_id`, or the first free seat if it is left out |
-| `DELETE /holds/{hold_id}` | Give a hold back |
+| `POST /events/{id}/holds` | Hold all of `seat_ids`, or the first `count` free seats |
+| `GET`, `DELETE /holds/{hold_id}` | See a hold, or give it back |
 | `POST /orders` | Pay for a hold. Needs an `Idempotency-Key` header |
+| `GET /me/bookings` | Your tickets |
 | `GET /events/{id}/audit` | Seats sold against orders and charges |
 
 ## How each problem is solved
@@ -110,13 +118,31 @@ python -m app.worker                 # the worker, in another
 ### Double booking
 Three layers, each of which works without the one before it:
 
-1. **Redis `SET NX EX`** ([holds.py](app/holds.py)). One buyer creates the key; everyone
-   else is turned away without using a database connection.
+1. **Redis keys with a time limit** ([cache.py](app/cache.py)). One buyer creates the keys; everyone
+   else is turned away without using a database connection. For one seat this is `SET NX EX`; a
+   small Lua script does the same for a group in one atomic step.
 2. **Postgres row lock.** `SELECT ... FOR UPDATE` makes "check, then update" atomic.
    Buyers who want any seat use `SKIP LOCKED`, which steps over seats that are being
    taken instead of queueing for them.
-3. **A partial unique index** ([schema.sql](app/schema.sql)) allows one `CONFIRMED` order
+3. **A partial unique index** ([002](app/migrations/002_shows_and_group_bookings.sql)) allows one confirmed sale
    per seat, so even a bug in the code above could not sell a seat twice.
+
+### Booking seats together
+Friends want all four seats or none. Every seat of a group is locked in one transaction, always in
+id order. Without that order, one buyer locking A1 then A2 and another locking A2 then A1 would
+each wait for the other forever (a deadlock).
+
+### Live updates
+Every booking is published to Redis, each API process hears it, and passes it to the seat maps open
+on that show ([live.py](app/live.py)). Redis sits in the middle because the buyer and the person
+watching are usually connected to different processes.
+
+- Changes are collected for 0.1 seconds and sent as one message. In a test with 400 people watching
+  40 buyers take 80 seats, each watcher got about 6 messages instead of 160, and all 400 ended with
+  the correct map.
+- Live messages can get lost, so they are never trusted: browsers reload the full map now and then,
+  and Postgres still decides who gets a seat. If the connection drops, the page checks every 2 seconds.
+- Someone too slow to keep up is disconnected, so one bad connection cannot fill the memory.
 
 ### Double charging
 - The first request inserts its `Idempotency-Key`; the primary key lets only one insert win.
@@ -168,7 +194,7 @@ API process, and seat counts from the worker.
 
 2,000 users, 50 seats, every payment sent twice. Measured on a laptop (Apple M1 Pro, 10 cores,
 16 GB) running k6 and the whole Docker stack together. All 8 runs ended with exactly 50 bookings
-and 50 charges.
+and 50 charges. These runs were made before live updates and group booking were added.
 
 | Arrival pattern | Clean runs | Hold request median | p95 | p99 |
 |---|---|---|---|---|
@@ -212,4 +238,4 @@ inside the API there, because free plans have no separate workers.
 - Payments are simulated; no real gateway is connected.
 - One Postgres and one Redis. To grow further, partition by event.
 - Accounts have no email check or password reset, and one person can register twice.
-- Tables are created at startup. A project with real users would use migrations (Alembic).
+- Database changes are numbered SQL files, applied once at startup. They only go forward.
