@@ -1,5 +1,7 @@
 # SeatLock
 
+[![CI](https://github.com/manreetbhatia/seatlock/actions/workflows/ci.yml/badge.svg)](https://github.com/manreetbhatia/seatlock/actions/workflows/ci.yml)
+
 A ticket booking backend that never sells a seat twice or charges a buyer twice,
 even when thousands of people click at the same moment.
 
